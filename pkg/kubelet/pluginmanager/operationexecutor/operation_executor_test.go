@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"go.uber.org/goleak"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
@@ -178,7 +179,10 @@ loop:
 
 func setup(t *testing.T) (context.Context, chan interface{}, chan interface{}, OperationExecutor) {
 	tCtx := ktesting.Init(t)
-	ch, quit := make(chan interface{}), make(chan interface{})
+	// Use a buffered channel to prevent goroutine leaks when time.After
+	// triggers before all operations send on ch. Buffer size matches max
+	// concurrent operations (numPluginsToRegister/numPluginsToUnregister).
+	ch, quit := make(chan interface{}, 2), make(chan interface{})
 	return tCtx, ch, quit, NewOperationExecutor(newFakeOperationGenerator(ch, quit))
 }
 
@@ -187,4 +191,91 @@ func setup(t *testing.T) (context.Context, chan interface{}, chan interface{}, O
 func startOperationAndBlock(ch chan<- interface{}, quit <-chan interface{}) {
 	ch <- nil
 	<-quit
+}
+
+// TestGoroutineLeak verifies that the buffered channel fix prevents the
+// goroutine leak issue described in #134939. When time.After triggers before
+// all operations send on ch, goroutines should not block forever because the
+// buffered channel allows sends to complete.
+func TestGoroutineLeak(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("os/signal.NotifyContext.func1"),
+		goleak.IgnoreTopFunction("k8s.io/kubernetes/test/utils/ktesting.init.1.func1"),
+		goleak.IgnoreTopFunction("k8s.io/kubernetes/test/utils/ktesting.(*progressReporter).run"),
+		goleak.IgnoreTopFunction("k8s.io/kubernetes/test/utils/ktesting.withTimeout.func2"))
+
+	tCtx := ktesting.Init(t)
+	// Use a buffered channel to prevent goroutine leaks. Buffer size of 2
+	// matches the number of concurrent operations (2 goroutines).
+	ch, quit := make(chan interface{}, 2), make(chan interface{})
+	oe := NewOperationExecutor(newLeakyOperationGenerator(ch, quit))
+
+	for i := 0; i < 2; i++ {
+		socketPath := "socket-path" + strconv.Itoa(i)
+		pluginInfo := cache.PluginInfo{SocketPath: socketPath}
+		_ = oe.UnregisterPlugin(tCtx, pluginInfo, nil)
+	}
+
+	// Use a short timeout to trigger the race condition
+	if !isOperationRunConcurrentlyWithTimeout(ch, quit, 2, 100*time.Millisecond) {
+		t.Logf("Timeout triggered before all operations completed (expected for this test)")
+	}
+}
+
+// leakyOperationGenerator adds a delay before sending on ch to force the race condition
+type leakyOperationGenerator struct {
+	ch   chan interface{}
+	quit chan interface{}
+}
+
+func newLeakyOperationGenerator(ch chan interface{}, quit chan interface{}) OperationGenerator {
+	return &leakyOperationGenerator{
+		ch:   ch,
+		quit: quit,
+	}
+}
+
+func (g *leakyOperationGenerator) GenerateRegisterPluginFunc(
+	ctx context.Context,
+	socketPath string,
+	pluginUUID types.UID,
+	pluginHandlers map[string]cache.PluginHandler,
+	actualStateOfWorldUpdater ActualStateOfWorldUpdater) func() error {
+	return func() error {
+		startOperationAndBlockWithDelay(g.ch, g.quit)
+		return nil
+	}
+}
+
+func (g *leakyOperationGenerator) GenerateUnregisterPluginFunc(
+	ctx context.Context,
+	pluginInfo cache.PluginInfo,
+	actualStateOfWorldUpdater ActualStateOfWorldUpdater) func() error {
+	return func() error {
+		startOperationAndBlockWithDelay(g.ch, g.quit)
+		return nil
+	}
+}
+
+func startOperationAndBlockWithDelay(ch chan<- interface{}, quit <-chan interface{}) {
+	time.Sleep(200 * time.Millisecond) // Delay to ensure timeout happens first
+	ch <- nil                          // This will block forever if receiver has left
+	<-quit
+}
+
+func isOperationRunConcurrentlyWithTimeout(ch <-chan interface{}, quit chan<- interface{}, numOperationsToRun int, timeout time.Duration) bool {
+	defer close(quit)
+	numOperationsStarted := 0
+loop:
+	for {
+		select {
+		case <-ch:
+			numOperationsStarted++
+			if numOperationsStarted == numOperationsToRun {
+				return true
+			}
+		case <-time.After(timeout):
+			break loop
+		}
+	}
+	return false
 }
